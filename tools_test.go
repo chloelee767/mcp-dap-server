@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -1190,6 +1191,46 @@ func TestGDBFullFlow(t *testing.T) {
 
 // callTool is a test helper that calls an MCP tool and returns the text content.
 // It fatals on transport errors and returns (text, isError) for tool-level results.
+// spawnExternalDelve starts a Delve DAP server as an external process and
+// returns its listen address. The caller is responsible for killing the process
+// via the returned cleanup function.
+func spawnExternalDelve(t *testing.T) (listenAddr string, cleanup func()) {
+	t.Helper()
+
+	cmd := exec.Command("dlv", "dap", "--listen", ":0")
+	cmd.Stderr = io.Discard
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("Failed to get stdout pipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Failed to start dlv: %v", err)
+	}
+
+	scanner := bufio.NewScanner(stdout)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "DAP server listening at") {
+			parts := strings.SplitN(line, ": ", 2)
+			if len(parts) == 2 {
+				listenAddr = strings.TrimSpace(parts[1])
+			}
+			break
+		}
+	}
+	if listenAddr == "" {
+		cmd.Process.Kill()
+		cmd.Wait()
+		t.Fatalf("Failed to parse dlv listen address")
+	}
+
+	cleanup = func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	}
+	return listenAddr, cleanup
+}
+
 func (ts *testSetup) callTool(t *testing.T, name string, args map[string]any) (string, bool) {
 	t.Helper()
 	result, err := ts.session.CallTool(ts.ctx, &mcp.CallToolParams{
@@ -1566,4 +1607,94 @@ func TestErrorBeforeDebuggerStarted(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConnectMode(t *testing.T) {
+	ts := setupMCPServerAndClient(t)
+	defer ts.cleanup()
+
+	binaryPath, cleanupBinary := compileTestProgram(t, ts.cwd, "helloworld")
+	defer cleanupBinary()
+
+	// Spawn dlv externally (simulates running under mirrord or another wrapper)
+	listenAddr, cleanupDlv := spawnExternalDelve(t)
+	defer cleanupDlv()
+
+	// Start debug session using connectAddr
+	f := filepath.Join(ts.cwd, "testdata", "go", "helloworld", "main.go")
+	result, err := ts.session.CallTool(ts.ctx, &mcp.CallToolParams{
+		Name: "debug",
+		Arguments: map[string]any{
+			"mode":        "binary",
+			"path":        binaryPath,
+			"connectAddr": listenAddr,
+			"breakpoints": []map[string]any{
+				{"file": f, "line": 7},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Failed to start connect-mode debug session: %v", err)
+	}
+	if result.IsError {
+		var errMsg string
+		for _, c := range result.Content {
+			if tc, ok := c.(*mcp.TextContent); ok {
+				errMsg += tc.Text
+			}
+		}
+		t.Fatalf("Debug session returned error: %s", errMsg)
+	}
+
+	// Verify debugging works: get context at breakpoint
+	contextStr := ts.getContextContent(t)
+	if !strings.Contains(contextStr, "main.main") {
+		t.Errorf("Expected context to contain 'main.main', got: %s", contextStr)
+	}
+
+	// Evaluate an expression
+	evalText, isErr := ts.callTool(t, "evaluate", map[string]any{
+		"expression": "greeting",
+		"frameID":    1000,
+		"context":    "repl",
+	})
+	if isErr {
+		t.Fatalf("Evaluate returned error: %s", evalText)
+	}
+	if !strings.Contains(evalText, "hello, world") {
+		t.Errorf("Expected 'hello, world' in eval result, got: %s", evalText)
+	}
+
+	// Stop: should disconnect without killing the external dlv process
+	stopText, isErr := ts.callTool(t, "stop", map[string]any{})
+	if isErr {
+		t.Fatalf("Stop returned error: %s", stopText)
+	}
+	if !strings.Contains(stopText, "external DAP server") {
+		t.Errorf("Expected stop message to mention external DAP server, got: %s", stopText)
+	}
+}
+
+func TestConnectModeConnectionError(t *testing.T) {
+	ts := setupMCPServerAndClient(t)
+	defer ts.cleanup()
+
+	// Try to connect to an address where nothing is listening
+	result, err := ts.session.CallTool(ts.ctx, &mcp.CallToolParams{
+		Name: "debug",
+		Arguments: map[string]any{
+			"mode":        "binary",
+			"path":        "/nonexistent",
+			"connectAddr": "127.0.0.1:1",
+		},
+	})
+	if err != nil {
+		// Transport-level error is acceptable
+		t.Logf("Got expected error: %v", err)
+		return
+	}
+	if !result.IsError {
+		t.Fatal("Expected error when connecting to non-listening address")
+	}
+	t.Logf("Got expected tool error: %v", result.Content)
 }

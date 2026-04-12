@@ -22,6 +22,7 @@ type debuggerSession struct {
 	logWriter       io.Writer        // writer for adapter stderr (log file or io.Discard)
 	backend         DebuggerBackend  // debugger-specific backend (delve, gdb, etc.)
 	capabilities    dap.Capabilities // capabilities reported by DAP server
+	externalDAP     bool             // true when connected to an externally-managed DAP server (connect mode)
 	launchMode      string           // "source", "binary", "core", or "attach"
 	programPath     string           // path to program being debugged
 	programArgs     []string         // command line arguments
@@ -47,7 +48,9 @@ Debugger selection (via 'debugger' parameter):
 - 'delve' (default): For Go programs only. Requires dlv to be installed.
 - 'gdb': For C/C++/Rust and other compiled languages. Requires GDB 14+ with native DAP support (gdb -i dap). GDB does not support 'source' mode; compile your program with debug symbols (gcc -g -O0) and use 'binary' mode.
 
-Choose the debugger based on the language of the program being debugged: use 'delve' for Go, use 'gdb' for C/C++/Rust.`
+Choose the debugger based on the language of the program being debugged: use 'delve' for Go, use 'gdb' for C/C++/Rust.
+
+Connect mode: To connect to an already-running DAP server (e.g. one launched under mirrord or another process wrapper), set 'connectAddr' to the server's TCP address (e.g. '127.0.0.1:2345'). The MCP server will skip spawning a debugger and connect directly. All modes work with connectAddr.`
 
 // registerTools registers the debugger tools with the MCP server.
 // logWriter is used to redirect adapter stderr output; pass io.Discard to suppress.
@@ -212,8 +215,9 @@ type DebugParams struct {
 	Breakpoints  []BreakpointSpec `json:"breakpoints,omitempty" mcp:"initial breakpoints"`
 	StopOnEntry  bool             `json:"stopOnEntry,omitempty" mcp:"stop at program entry instead of running to first breakpoint"`
 	Port         string           `json:"port,omitempty" mcp:"port for DAP server (default: auto-assigned)"`
-	Debugger string `json:"debugger,omitempty" mcp:"debugger to use: 'delve' (default) or 'gdb'"`
-	GDBPath  string `json:"gdbPath,omitempty" mcp:"path to gdb binary (default: auto-detected from PATH). Requires GDB 14+."`
+	Debugger    string `json:"debugger,omitempty" mcp:"debugger to use: 'delve' (default) or 'gdb'"`
+	GDBPath     string `json:"gdbPath,omitempty" mcp:"path to gdb binary (default: auto-detected from PATH). Requires GDB 14+."`
+	ConnectAddr string `json:"connectAddr,omitempty" mcp:"address of an already-running DAP server to connect to (e.g. '127.0.0.1:2345'). Skips spawning a debugger — use when the debugger is launched externally (e.g. under mirrord)."`
 }
 
 // ContextParams defines the parameters for getting debugging context.
@@ -716,8 +720,10 @@ func (ds *debuggerSession) stop(ctx context.Context, _ *mcp.ServerSession, param
 		}, nil
 	}
 
-	if params.Arguments.Detach && ds.client != nil {
+	if (params.Arguments.Detach || ds.externalDAP) && ds.client != nil {
 		// Send disconnect with terminateDebuggee=false so the debuggee keeps running.
+		// For external DAP servers, always disconnect gracefully without terminating
+		// since we don't own the debugger process.
 		seq, err := ds.client.DisconnectRequest(false)
 		if err != nil {
 			log.Printf("stop: disconnect request failed: %v", err)
@@ -726,9 +732,13 @@ func (ds *debuggerSession) stop(ctx context.Context, _ *mcp.ServerSession, param
 				log.Printf("stop: disconnect response error: %v", err)
 			}
 		}
+		msg := "Detached from process (debuggee still running)"
+		if ds.externalDAP {
+			msg = "Disconnected from external DAP server (debuggee still running)"
+		}
 		ds.cleanup()
 		return &mcp.CallToolResultFor[any]{
-			Content: []mcp.Content{&mcp.TextContent{Text: "Detached from process (debuggee still running)"}},
+			Content: []mcp.Content{&mcp.TextContent{Text: msg}},
 		}, nil
 	}
 
@@ -757,6 +767,7 @@ func (ds *debuggerSession) cleanup() {
 		ds.cmd = nil
 	}
 
+	ds.externalDAP = false
 	ds.launchMode = ""
 	ds.programPath = ""
 	ds.programArgs = nil
@@ -829,30 +840,40 @@ func (ds *debuggerSession) debug(ctx context.Context, _ *mcp.ServerSession, para
 		return nil, fmt.Errorf("unsupported debugger: %s (must be 'delve' or 'gdb')", debugger)
 	}
 
-	// Spawn DAP server via backend
-	cmd, listenAddr, err := ds.backend.Spawn(port, ds.logWriter)
-	if err != nil {
-		return nil, err
-	}
-	ds.cmd = cmd
-
-	// Connect DAP client based on transport mode
-	switch ds.backend.TransportMode() {
-	case "tcp":
-		client, err := newDAPClient(listenAddr)
+	// Connect to DAP server: either connect to an external one or spawn a new one
+	if params.Arguments.ConnectAddr != "" {
+		// Connect mode: connect to an externally-managed DAP server
+		client, err := newDAPClient(params.Arguments.ConnectAddr)
+		if err != nil {
+			return nil, fmt.Errorf("connecting to DAP server at %s: %w", params.Arguments.ConnectAddr, err)
+		}
+		ds.client = client
+		ds.externalDAP = true
+	} else {
+		// Spawn mode: start a new debugger process
+		cmd, listenAddr, err := ds.backend.Spawn(port, ds.logWriter)
 		if err != nil {
 			return nil, err
 		}
-		ds.client = client
-	case "stdio":
-		gdb := ds.backend.(*gdbBackend)
-		stdout, stdin := gdb.StdioPipes()
-		ds.client = newDAPClientFromRWC(&readWriteCloser{
-			Reader:      stdout,
-			WriteCloser: stdin,
-		})
-	default:
-		return nil, fmt.Errorf("unsupported transport mode: %s", ds.backend.TransportMode())
+		ds.cmd = cmd
+
+		switch ds.backend.TransportMode() {
+		case "tcp":
+			client, err := newDAPClient(listenAddr)
+			if err != nil {
+				return nil, err
+			}
+			ds.client = client
+		case "stdio":
+			gdb := ds.backend.(*gdbBackend)
+			stdout, stdin := gdb.StdioPipes()
+			ds.client = newDAPClientFromRWC(&readWriteCloser{
+				Reader:      stdout,
+				WriteCloser: stdin,
+			})
+		default:
+			return nil, fmt.Errorf("unsupported transport mode: %s", ds.backend.TransportMode())
+		}
 	}
 	caps, err := ds.client.InitializeRequest(ds.backend.AdapterID())
 	if err != nil {
@@ -922,7 +943,11 @@ func (ds *debuggerSession) debug(ctx context.Context, _ *mcp.ServerSession, para
 		switch resp := msg.(type) {
 		case dap.ResponseMessage:
 			if !resp.GetResponse().Success {
-				return nil, fmt.Errorf("unable to start debug session: %s", resp.GetResponse().Message)
+				errMsg := resp.GetResponse().Message
+				if errResp, ok := resp.(*dap.ErrorResponse); ok && errResp.Body.Error != nil {
+					errMsg = errResp.Body.Error.Format
+				}
+				return nil, fmt.Errorf("unable to start debug session: %s", errMsg)
 			}
 			// Launch response consumed; continue reading for initialized event
 		case *dap.InitializedEvent:

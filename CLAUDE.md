@@ -174,6 +174,13 @@ func TestSomething(t *testing.T) {
 - GDB: C/C++ programs, stdio transport, requires GDB 14+ (native DAP)
 - Backend selection via `debugger` parameter in `debug` tool ("delve" or "gdb")
 
+### Connect Mode (External DAP Server)
+- Set `connectAddr` parameter in the `debug` tool to connect to an already-running DAP server instead of spawning one
+- Use case: debugging under process wrappers like mirrord (e.g., `mirrord exec ... dlv dap --listen :2345`)
+- Composes with all modes (source, binary, core, attach) — the mode controls what the external DAP server does
+- `externalDAP` flag on `debuggerSession` controls cleanup: stop always disconnects gracefully without killing the external process
+- The backend is still selected for `AdapterID()` and `LaunchArgs()`/`AttachArgs()` — only `Spawn()` is skipped
+
 ### State Management
 - `debuggerSession` is shared across all tool calls within a session
 - Only one debugger can be active per MCP server session
